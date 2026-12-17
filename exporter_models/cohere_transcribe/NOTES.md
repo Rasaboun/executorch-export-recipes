@@ -8,20 +8,19 @@ in `_cohere_transcribe.py` wrap transformers' `cohere_asr_v2` weights (5.27.0); 
 
 ## The .pte contract
 
-Three methods, constants from the config, and a baked `get_model_schema`:
+Two methods, constants from the config, and a baked `get_model_schema`:
 
 | method | in | out |
 |---|---|---|
-| `encode` | `f32[T]` 16 kHz, T = 1280·b, b 2..437 (0.16..34.96 s) | `f32[8,8,S,128]` cross-attention K/V of the 4 decoder layers, S = b |
-| `decode` | `i64[1,1]` token, `i64[1]` position, the `encode` output | `f32[1,16384]` logits |
-| `align` | `f32[T]`, as `encode` | `f32[S,14965]` CTC log-probs (80 ms), `f32[8S,2]` word start/end log-sigmoid (10 ms) |
+| `encode` | `f32[T]` 16 kHz, T = 1280·b, b 2..437 (0.16..34.96 s) | `f32[8,8,S,128]` cross-attention K/V of the 4 decoder layers, S = b; `f32[S,14965]` CTC log-probs (80 ms); `f32[8S,2]` word start/end log-sigmoid (10 ms) |
+| `decode` | `i64[1,1]` token, `i64[1]` position, the first `encode` output | `f32[1,16384]` logits |
 
 The task feeds the prompt `▁ <|startofcontext|> <|startoftranscript|> <|pnc|> <|clean||verbatim|> <|lang|>` one
 token per `decode` call (`<|unklang|>` detects the language), then decodes greedily until `<|endoftext|>`
 (`get_eos_id`). The self-attention cache (256 slots, `get_max_tokens`) lives in the program and is masked by
-position, so a new clip starts again at position 0. `align` is only run for word timestamps: it recomputes the
-encoder up to block 18 (ExecuTorch stores the weights `encode` and `align` share once) and returns what
-transformers' `align_word_timestamps` reads.
+position, so a new clip starts again at position 0. Word timing comes out of the same encoder pass, from blocks 8
+and 18: what transformers' `align_word_timestamps` reads. A separate method would rerun 19 of the 24 blocks
+(host XNNPACK: 1.72x slower per timed clip) and, on QNN, carry an fp32 copy of their weights.
 
 ## Port decisions
 
@@ -55,21 +54,23 @@ FLEURS test ja; 2,321 clips) with the task's "no speech" retry:
 
 ## Artifact
 
-`cohere_transcribe_2_0_nano_xnnpack_8da4w_mixed.pte`, 321,779,924 bytes, sha256
-`228816424a01ff63b898fee178d41c75b265c68a6ce745ab3ac52dbbc6906062`, from
+`cohere_transcribe_2_0_nano_xnnpack_8da4w.pte`, 321,049,728 bytes, sha256
+`cc20d1563ca07af367b907630c000227b6cd03a6b9a10ed60738f64b8017f457`, from
 
 ```bash
 uv run --locked --project exporter_models/cohere_transcribe exporter export cohere_transcribe --backend xnnpack --output-dir <dir>
 ```
 
-This recipe rebuilds it byte for byte (macOS arm64, the locked stack). The tokenizer is the base model's
+Built on Linux x86_64 with ExecuTorch 1.6 (software-mansion-labs fork). The build before word timing moved into
+`encode` (321,779,924 bytes, sha256 `228816424a01ff63b898fee178d41c75b265c68a6ce745ab3ac52dbbc6906062`) gives the
+same `check` results below. The tokenizer is the base model's
 `tokenizer.json`, unchanged; word timestamps also need its `alignment_tokenizer/tokenizer.json`.
 
 ## Validation
 
 ```bash
 uv run --project exporter_models/cohere_transcribe python exporter_models/cohere_transcribe/tools/check.py parity
-uv run --project exporter_models/cohere_transcribe python exporter_models/cohere_transcribe/tools/check.py check <dir>/cohere_transcribe_2_0_nano_xnnpack_8da4w_mixed.pte
+uv run --project exporter_models/cohere_transcribe python exporter_models/cohere_transcribe/tools/check.py check <dir>/cohere_transcribe_2_0_nano_xnnpack_8da4w.pte
 ```
 
 Host results (macOS arm64, ExecuTorch Python runtime), on the base model's 28 test clips:
@@ -78,7 +79,22 @@ Host results (macOS arm64, ExecuTorch Python runtime), on the base model's 28 te
   dither transformers adds.
 - `check`: 16/28 token-identical to the eager fp32 modules; the rest differ by quantization drift (punctuation,
   hyphenation, case, a few words), 0.4 % CER against transformers' transcripts overall.
+- Word timing: the CTC head's best class matches the eager fp32 model on 6070/6097 frames.
 - The program's method shapes and constants match `xnnpack/config.json`.
 
 On the iOS simulator through react-native-executorch's task, word timestamps match the full-precision model's to
 20 ms for 94 % of 825 words (98 % within 80 ms). Not yet measured on a physical device.
+
+## Other backends
+
+Same contract and constants; `decode` and the alignment heads' tail stay on XNNPACK. They need ExecuTorch built
+from software-mansion-labs/executorch#36 (fixes upstreamed as pytorch/executorch#26718, #26719, #26774, #26778,
+#26943, #26946); QNN also needs `QNN_SDK_ROOT`.
+
+| backend | file | size | encoder |
+|---|---|---:|---|
+| Vulkan | `cohere_transcribe_2_0_nano_vulkan_8da4w.pte` | 360 MB | GPU, the XNNPACK file's 8da4w weights |
+| QNN | `cohere_transcribe_2_0_nano_qnn_a16w4_<v73..v81>.pte` | 352 MB | HTP at a fixed 35 s window, 16-bit activations, 4-bit weights, calibrated on 28 FLEURS validation clips; CTC head fp32 on XNNPACK |
+| MLX | `cohere_transcribe_2_0_nano_mlx_4w.pte` | 315 MB | Apple GPU in fp16, 4-bit weights; CTC head 8-bit |
+
+No QNN file for Hexagon v69: its HTP has no 16-bit x 16-bit MatMul.

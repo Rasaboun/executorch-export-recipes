@@ -9,7 +9,7 @@
   "license": "apache-2.0",
   "variants": [
     {
-      "file": "cohere_transcribe_2_0_nano_xnnpack_8da4w_mixed.pte",
+      "file": "cohere_transcribe_2_0_nano_xnnpack_8da4w.pte",
       "precision": "8da4w",
       "quantized": true,
       "quantize": "mixa",
@@ -20,7 +20,9 @@
             {"shape": [559360], "dtype": "float32"}
           ],
           "outputs": [
-            {"shape": [8, 8, 437, 128], "dtype": "float32"}
+            {"shape": [8, 8, 437, 128], "dtype": "float32"},
+            {"shape": [437, 14965], "dtype": "float32"},
+            {"shape": [3496, 2], "dtype": "float32"}
           ]
         },
         "decode": {
@@ -31,15 +33,6 @@
           ],
           "outputs": [
             {"shape": [1, 16384], "dtype": "float32"}
-          ]
-        },
-        "align": {
-          "inputs": [
-            {"shape": [559360], "dtype": "float32"}
-          ],
-          "outputs": [
-            {"shape": [437, 14965], "dtype": "float32"},
-            {"shape": [3496, 2], "dtype": "float32"}
           ]
         },
         "get_max_tokens": 256,

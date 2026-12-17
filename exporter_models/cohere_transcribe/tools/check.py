@@ -3,7 +3,8 @@
     uv run --project exporter_models/cohere_transcribe python exporter_models/cohere_transcribe/tools/check.py parity
         the eager export modules vs transformers' generate, token for token
     uv run --project exporter_models/cohere_transcribe python exporter_models/cohere_transcribe/tools/check.py check PTE
-        the .pte's encode/decode vs the eager fp32 modules, token for token (a quantized program shows its drift)
+        the .pte's encode/decode vs the eager fp32 modules, token for token (a quantized program shows its drift),
+        and encode's word timing outputs: the CTC head's best class per frame and the boundary scores
 """
 import importlib.util
 import json
@@ -80,8 +81,18 @@ def check(pte):
     e, d = program.load_method("encode"), program.load_method("decode")
     proc, model = ct.load()
     enc, dec = ct.Encode(model, proc).eval(), ct.Decode(model).eval()
+    timed = ct.TimedEncode(model, enc).eval()
     eos, same, rows = model.config.eos_token_id, 0, clips()
+    ctc_agree, ctc_frames, boundary_err = 0, 0, 0.0
     for c in rows:
+        audio = wav(c["path"])
+        audio = audio[: audio.shape[0] // ct.BLOCK * ct.BLOCK].contiguous()
+        with torch.inference_mode():
+            _, ctc, boundary = timed(audio)
+        _, got_ctc, got_boundary = e.execute([audio])
+        ctc_agree += int((got_ctc.argmax(-1) == ctc.argmax(-1)).sum())
+        ctc_frames += ctc.shape[0]
+        boundary_err = max(boundary_err, float((got_boundary.exp() - boundary.exp()).abs().max()))
         prompt = prompt_ids(proc, c["lang"])
         with torch.inference_mode():
             want = greedy(enc, dec, wav(c["path"]), prompt, eos)
@@ -91,6 +102,8 @@ def check(pte):
         if got != want:
             print(f"DIFF {c['id']}\n  eager: {proc.decode([want], skip_special_tokens=True)[0]}\n  pte  : {proc.decode([got], skip_special_tokens=True)[0]}")
     print(f"check: {same}/{len(rows)} clips token-identical (.pte vs eager fp32)")
+    print(f"timing: CTC best class agrees on {ctc_agree}/{ctc_frames} frames, boundary probability off by "
+          f"{boundary_err:.3f} at most")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# Per-model export environment for cohere_transcribe (XNNPACK).
+# Per-model export environment for cohere_transcribe (XNNPACK; Vulkan, QNN and MLX need the fork, see NOTES.md).
 #   uv run --project exporter_models/cohere_transcribe exporter export cohere_transcribe --backend xnnpack --output-dir <dir>
 #
 # Targets ExecuTorch 1.6 (react-native-executorch's 1.6 native libs).

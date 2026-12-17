@@ -1,18 +1,16 @@
 """Cohere Transcribe 2.0 nano as three ExecuTorch methods for react-native-executorch's Cohere Transcribe task.
 
-  encode(audio f32[T]) -> cross_kv f32[2L, H, S, D]
+  encode(audio f32[T]) -> (cross_kv f32[2L, H, S, D], ctc_log_probs f32[S, 14965], boundary f32[8 S, 2])
       16 kHz mono samples in. The mel front-end runs in the graph (pre-emphasis, centred STFT as a conv1d with a DFT
       kernel since ExecuTorch has no stft, Slaney mel, log, per-feature normalisation), then the FastConformer encoder,
       the projector and every decoder layer's cross-attention keys (k_norm applied) and values, computed ONCE per clip:
       recomputing them per token would cost ~3.7 GFLOP a step at 35 s.
+      Word timing comes out of the same pass: the word timestamp (CTC) head on block 8 and the word boundary head on
+      block 18, what transformers' `align_word_timestamps` reads, already log-softmaxed and log-sigmoided. The CTC head
+      is 8-bit (11.5 MB), the boundary head fp32.
   decode(token i64[1, 1], pos i64[1], cross_kv) -> logits f32[1, V]
       One decoder step; the self-attention KV cache (MAX_TOKENS slots, prompt included) lives in the program and is
       masked by position, so a new clip just starts again at pos 0.
-  align(audio f32[T]) -> (ctc_log_probs f32[S, 14965], boundary f32[8 S, 2])
-      Word timing, run only when asked: the mel front-end and the encoder up to block 18 again (ExecuTorch stores
-      their weights once for both methods), then the word timestamp (CTC) head on block 8 and the word boundary head
-      on block 18. The outputs are what transformers' `align_word_timestamps` reads, already log-softmaxed and
-      log-sigmoided. The CTC head is 8-bit (11.5 MB), the boundary head fp32.
 
 The prompt (fed one token per decode step, the last one yields the first word) is the processor's decoder_input_ids:
   ▁ <|startofcontext|> <|startoftranscript|> <|pnc|> <|clean|> <|fr|>     greedy until <|endoftext|>.
@@ -73,7 +71,10 @@ class Encode(nn.Module):
         return ((logmel - mean) / (std + EPS))[None]                        # [1, frames, 128]
 
     def forward(self, audio):
-        h = self.projector(self.encoder(self.features(audio)).last_hidden_state)   # [1, S, 1024]
+        return self.cross_kv(self.projector(self.encoder(self.features(audio)).last_hidden_state))
+
+    def cross_kv(self, h):
+        """Every decoder layer's cross-attention keys and values for the projected encoder output h [1, S, 1024]."""
         kv = []
         for layer in self.layers:
             a = layer.encoder_attn
@@ -83,30 +84,138 @@ class Encode(nn.Module):
         return torch.stack(kv)                                              # [2L, H, S, D]
 
 
-class Align(nn.Module):
-    """Word timing: the mel features and the encoder up to the alignment head's deepest block, then its two heads.
-    Returns the word timestamp (CTC) head's log-probabilities per encoder frame [S, V] (80 ms) and the word boundary
-    head's log-sigmoid start/end scores per spectrogram frame [T, 2] (10 ms), as the processor's aligner reads them."""
+class StaticEncode(nn.Module):
+    """`Encode` with the encoder at one fixed size (MAX_SECONDS), for delegates that need static shapes (QNN, the
+    Core ML Neural Engine). Same contract: encode(audio f32[T]) -> cross_kv f32[2L, H, S, D].
 
-    def __init__(self, model, enc):
+    The mel front-end runs at the real length, as in `Encode` (its per-feature normalisation must see only real
+    frames), then the features are zero-padded to F_MAX frames and the encoder runs on all of them with the masks
+    transformers applies to a padded batch: the subsampler zeroes the padded frames after every convolution, attention
+    ignores padded keys, and the convolution module zeroes padded frames before its depthwise convolution. The real
+    frames' outputs therefore match `Encode`'s, and the padded tail is sliced off at the end. The masks are built from
+    the input length outside the static part, so a delegate sees fixed shapes only."""
+
+    def __init__(self, enc: Encode):
         super().__init__()
-        self.enc, self.head = enc, model.alignment_head
+        self.enc = enc
+        self.f_max = SR * MAX_SECONDS // BLOCK * 8                          # 3496 mel frames
+        self.s_max = SR * MAX_SECONDS // BLOCK                              # 437 encoder frames
+
+    def masks(self, frames):
+        """The frame masks for `frames` real mel frames: one per subsampler stage, then the encoder's."""
+        sub = self.enc.encoder.subsampler
+        stage, n, size = [], frames, self.f_max
+        for layer in sub.layers:
+            if isinstance(layer, nn.Conv2d):
+                if layer.stride != (1, 1):
+                    n = (n + 2 * layer.padding[0] - layer.kernel_size[0]) // layer.stride[0] + 1
+                    size = (size + 2 * layer.padding[0] - layer.kernel_size[0]) // layer.stride[0] + 1
+                stage.append(torch.arange(size) < n)
+        return torch.arange(self.f_max) < frames, stage, n
+
+    def front(self, audio):
+        """The dynamic part: mel features at the real length, zero-padded to F_MAX frames, and the frame masks.
+        Returns (x [1, 1, F_MAX, 128], masks), the inputs of `core`, which have fixed shapes."""
+        feats = self.enc.features(audio)                                    # [1, T // HOP, 128]
+        frame_ok, stage, _ = self.masks(feats.shape[1])
+        x = F.pad(feats, (0, 0, 0, self.f_max - feats.shape[1]))
+        return (x * frame_ok[None, :, None].to(x.dtype)).unsqueeze(1), stage
+
+    def core(self, x, stage, taps=()):
+        """The static part: encoder, projector and cross-attention K/V over F_MAX padded frames, given `front`'s
+        outputs. Returns [2L, H, S_MAX, D] (rows past the real frames are junk), then the output of each encoder block
+        in `taps` [1, S_MAX, 768] if any."""
+        e = self.enc.encoder
+        i = 0
+        for layer in e.subsampler.layers:
+            x = layer(x)
+            if isinstance(layer, nn.Conv2d):
+                x = x * stage[i][None, None, :, None].to(x.dtype)
+                i += 1
+        h = e.subsampler.linear(x.transpose(1, 2).reshape(1, x.shape[2], -1))
+        ok = stage[-1]
+        pe = e.rotary_emb(h, torch.arange(self.s_max)[None])
+        attn = ok.view(1, 1, 1, self.s_max)                                 # padded keys masked for every query
+        conv = ok.view(1, 1, 1, self.s_max)
+        states = []
+        for i, layer in enumerate(e.layers):
+            h = layer(h, attention_mask=attn, conv_mask=conv, position_embeddings=pe)
+            if i in taps:
+                states.append(h)
+        kv = self.enc.cross_kv(self.enc.projector(e.out_norm(h)))
+        return (kv, *states) if taps else kv
+
+    def forward(self, audio):
+        return self.core(*self.front(audio))[:, :, : s_of(audio.shape[0])]  # [2L, H, S, D]
+
+
+class _Core(nn.Module):
+    """`StaticEncode.core` with the blocks the alignment heads read tapped: (x, *masks) -> (cross_kv, *states)."""
+
+    def __init__(self, st: StaticEncode, taps):
+        super().__init__()
+        self.st, self.taps = st, tuple(taps)
+
+    def forward(self, x, *stage):
+        return self.st.core(x, list(stage), self.taps)
+
+
+class TimedStaticEncode(nn.Module):
+    """`TimedEncode`'s contract with the encoder static (`StaticEncode`): the core, or a PT2E-quantized copy of
+    `_Core` (a GraphModule), runs at F_MAX on the delegate; the heads run on its tapped blocks at the real length."""
+
+    def __init__(self, model, st: StaticEncode, core=None):
+        super().__init__()
+        self.st, self.heads = st, AlignHeads(model)
+        self.core = core if core is not None else _Core(st, self.heads.taps)
+
+    def forward(self, audio):
+        x, stage = self.st.front(audio)
+        kv, ctc_in, boundary_in = self.core(x, *stage)
+        s = s_of(audio.shape[0])
+        feats = x[:, 0, : audio.shape[0] // HOP]                            # the real frames are `features` as is
+        return (kv[:, :, :s], *self.heads(ctc_in[:, :s], boundary_in[:, :s], feats))
+
+
+class AlignHeads(nn.Module):
+    """The alignment head on the encoder's blocks: the word timestamp (CTC) head's log-probabilities per encoder frame
+    [S, V] (80 ms) and the word boundary head's log-sigmoid start/end scores per spectrogram frame [T, 2] (10 ms), as
+    the processor's aligner reads them. `ctc_dtype` is the dtype the CTC head computes in."""
+
+    def __init__(self, model, ctc_dtype=torch.float32):
+        super().__init__()
+        self.head, self.ctc_dtype = model.alignment_head, ctc_dtype
         cfg = self.head.config
-        self.ctc_layer, self.boundary_layer = cfg.word_timestamp_layer, cfg.word_boundary_layer
+        self.taps = (cfg.word_timestamp_layer, cfg.word_boundary_layer)
+
+    def forward(self, ctc_in, boundary_in, feats):
+        ctc = self.head.word_timestamp_head[str(self.taps[0])](ctc_in.to(self.ctc_dtype)).float()
+        boundary = self.head.word_boundary_head(self.head.projector(boundary_in.float(), feats))
+        return ctc[0].log_softmax(-1), F.logsigmoid(boundary[0])
+
+
+class TimedEncode(nn.Module):
+    """`encode` with word timing: one encoder pass gives the cross-attention K/V and the alignment heads' outputs.
+    `dtype` runs the encoder, the projector and the K/V in it, for a GPU delegate (the front-end and the boundary head
+    stay fp32, every output is fp32). `mel` replaces `Encode.features`, for a partitioner that leaves it out."""
+
+    def __init__(self, model, enc: Encode, dtype=None, ctc_dtype=torch.float32, mel=None):
+        super().__init__()
+        self.enc, self.dtype, self.mel = enc, dtype, mel
+        self.heads = AlignHeads(model, ctc_dtype)
 
     def forward(self, audio):
         e = self.enc.encoder
-        feats = self.enc.features(audio)                                    # [1, T, 128]
-        h = e.subsampler(feats, None)
+        feats = self.mel(audio) if self.mel is not None else self.enc.features(audio)   # [1, T, 128]
+        h = e.subsampler(feats if self.dtype is None else feats.to(self.dtype), None)
         pe = e.rotary_emb(h, torch.arange(h.shape[1])[None])
         states = {}
-        for i, layer in enumerate(e.layers[: self.boundary_layer + 1]):    # the blocks past it don't matter here
+        for i, layer in enumerate(e.layers):
             h = layer(h, attention_mask=None, conv_mask=None, position_embeddings=pe)
-            states[i] = h
-        ctc = self.head.word_timestamp_head[str(self.ctc_layer)](states[self.ctc_layer])
-        projected = self.head.projector(states[self.boundary_layer], feats)
-        boundary = self.head.word_boundary_head(projected)
-        return ctc[0].log_softmax(-1), F.logsigmoid(boundary[0])
+            if i in self.heads.taps:
+                states[i] = h
+        kv = self.enc.cross_kv(self.enc.projector(e.out_norm(h))).float()
+        return (kv, *self.heads(*(states[i] for i in self.heads.taps), feats))
 
 
 class Decode(nn.Module):
@@ -163,11 +272,15 @@ class Pointwise(nn.Module):
         return self.linear(x.transpose(1, 2)).transpose(1, 2)
 
 
-def quantize(model, quant):
+def quantize(model, quant, encoder="8da4w", ctc_head=True):
     """Every linear of the encoder and decoder (and the head) at 8-bit dynamic activations with int8 per-channel
     (8da8w) or int4 group-32 (8da4w) weights: XNNPACK's kernels for both. A "-all" variant also turns the pointwise
     convolutions into linears first (exact) and stores the embedding at 4-bit group 32 (the LLM's embedding format,
-    so react-native-executorch's runtime has the kernel): ~460 -> ~260 MB at 8da4w."""
+    so react-native-executorch's runtime has the kernel): ~460 -> ~260 MB at 8da4w.
+
+    encoder="fp16" leaves everything `encode` runs float (encoder, projector, the decoder's cross-attention K/V
+    projections) for a GPU/NPU delegate that computes it in fp16; `decode` and the alignment heads keep the recipe.
+    ctc_head=False leaves the CTC head a float linear, for a delegate without dynamic activation quantization."""
     if quant == "fp32":
         return
     from torchao.quantization import Int8DynamicActivationIntxWeightConfig, quantize_
@@ -196,7 +309,12 @@ def quantize(model, quant):
         get_quant_embedding_transform("4,32")(model.model.decoder)
     elif extra:
         raise SystemExit(f"unknown quant {quant}")
-    lin = lambda m, fqn: isinstance(m, nn.Linear) and "alignment_head" not in fqn
+    in_encode = lambda fqn: encoder == "fp16" and (
+        fqn.startswith(("model.encoder.", "model.multi_modal_projector."))
+        or fqn.endswith(("encoder_attn.k_proj", "encoder_attn.v_proj")))
+    if encoder not in ("8da4w", "fp16"):
+        raise SystemExit(f"unknown encoder precision {encoder}")
+    lin = lambda m, fqn: isinstance(m, nn.Linear) and "alignment_head" not in fqn and not in_encode(fqn)
     at8 = lambda fqn: bool(keep8) and any(fqn == k or fqn.startswith(k + ".") for k in keep8)
     if keep8:
         quantize_(model, Int8DynamicActivationIntxWeightConfig(weight_dtype=torch.int8, weight_granularity=PerAxis(0)),
@@ -208,8 +326,9 @@ def quantize(model, quant):
     heads = model.alignment_head.word_timestamp_head
     for name, child in list(heads.named_children()):
         heads[name] = Pointwise(child).linear                   # the head transposes itself: [B, S, 768] in
-    quantize_(heads, Int8DynamicActivationIntxWeightConfig(weight_dtype=torch.int8, weight_granularity=PerAxis(0)),
-              filter_fn=lambda m, fqn: isinstance(m, nn.Linear))
+    if ctc_head:
+        quantize_(heads, Int8DynamicActivationIntxWeightConfig(weight_dtype=torch.int8, weight_granularity=PerAxis(0)),
+                  filter_fn=lambda m, fqn: isinstance(m, nn.Linear))
 
 
 def s_of(t):
