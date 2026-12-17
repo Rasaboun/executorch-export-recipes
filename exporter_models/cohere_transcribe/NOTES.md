@@ -89,7 +89,7 @@ On the iOS simulator through react-native-executorch's task, word timestamps mat
 
 Same contract and constants; `decode` and the alignment heads' tail stay on XNNPACK. They need ExecuTorch built
 from software-mansion-labs/executorch#36 (fixes upstreamed as pytorch/executorch#26718, #26719, #26774, #26778,
-#26943, #26946); QNN also needs `QNN_SDK_ROOT`.
+#26828, #26943, #26946, #26951); QNN also needs `QNN_SDK_ROOT`.
 
 | backend | file | size | encoder |
 |---|---|---:|---|
@@ -98,3 +98,16 @@ from software-mansion-labs/executorch#36 (fixes upstreamed as pytorch/executorch
 | MLX | `cohere_transcribe_2_0_nano_mlx_4w.pte` | 315 MB | Apple GPU in fp16, 4-bit weights; CTC head 8-bit |
 
 No QNN file for Hexagon v69: its HTP has no 16-bit x 16-bit MatMul.
+
+On device (2026-12-17), RNE's task end to end (encode, decode, word timing), median ms of 3 runs (1 for de60/es60):
+
+| device | backend | en5 | en30 | en60 | de60 | es60 | vs XNNPACK |
+|---|---|---:|---:|---:|---:|---:|---|
+| Galaxy S26 Ultra | QNN v81 | 255 | 1144 | 2147 | 1885 | 2610 | case/punctuation in 3 clips, 1 extra word; timing within 0.12 s but one word 0.64 s |
+| Galaxy S26 Ultra | Vulkan | 352 | 1750 | 3426 | 3680 | 3794 | same text but 3 words in es60; timing within 0.04 s |
+| Galaxy S26 Ultra | XNNPACK | 387 | 2128 | 4137 | 4030 | 4557 | |
+| iPhone 16 | MLX | 235 | 1143 | 2207 | 2484 | 2441 | 1 word differs; timing within 0.06 s (en), 0.64 s worst |
+| iPhone 16 | XNNPACK | 262 | 1491 | 2938 | 3047 | 3171 | |
+
+MLX needs its buffer cache capped (software-mansion/react-native-executorch#1718, software-mansion-labs/executorch#37):
+every new input length leaves about 600 MB of cached GPU buffers behind, and iOS killed the app at the fifth clip.
